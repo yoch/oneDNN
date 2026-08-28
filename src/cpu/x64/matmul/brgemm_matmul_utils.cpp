@@ -2200,6 +2200,13 @@ void init_scratchpad(memory_tracking::registrar_t &scratchpad,
     if (bgmmc.use_buffer_c)
         scratchpad.book(key_brgemm_primitive_buffer,
                 bgmmc.nthr * bgmmc.buffer_c_per_thread_sz, default_data_align);
+    else if (is_superset(bgmmc.isa, avx512_core_amx) && bgmmc.nthr > 1) {
+        const size_t rows = (size_t)bgmmc.M_blk + 32;
+        scratchpad.book(key_brgemm_primitive_buffer,
+                (size_t)bgmmc.nthr * rows * (size_t)bgmmc.LDC
+                        * (size_t)bgmmc.acc_dt_sz,
+                default_data_align);
+    }
 
     if (bgmmc.use_buffer_reduce) {
         const bool is_reduce_f32 = bgmmc.reduce_dt == f32;

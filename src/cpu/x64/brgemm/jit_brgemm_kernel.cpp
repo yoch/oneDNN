@@ -3979,6 +3979,7 @@ void jit_brgemm_kernel_t<Wmm>::generate() {
 
     add(rsp, regscratchpad_.Size());
 
+    if (brg.is_tmm) sfence();
     postamble();
 
     align(32);

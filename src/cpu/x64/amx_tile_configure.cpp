@@ -17,6 +17,8 @@
 #include "cpu/x64/amx_tile_configure.hpp"
 #include "cpu/x64/jit_generator.hpp"
 
+#include <cstring>
+
 namespace dnnl {
 namespace impl {
 namespace cpu {
@@ -91,16 +93,23 @@ private:
 
 status_t amx_tile_configure(const char palette[AMX_PALETTE_SIZE]) {
     static const jit_amx_tilecfg_t tilecfg(/* is_lazy = */ false);
-    tilecfg.tile_configure(palette);
+    // LDTILECFG #GP if the memory operand is not 64-byte aligned. Palettes
+    // live in std::set / packed structs and are often only 16-byte aligned.
+    alignas(64) char aligned[AMX_PALETTE_SIZE];
+    std::memcpy(aligned, palette, AMX_PALETTE_SIZE);
+    tilecfg.tile_configure(aligned);
     return status::success;
 };
 
 status_t amx_tile_lazy_configure(const char palette[AMX_PALETTE_SIZE]) {
     static const jit_amx_tilecfg_t tilecfg(/* is_lazy = */ true);
     // Must be a per-thread storage to avoid writing race condition if used as
-    // a member of `jit_amx_tilecfg_t` class.
-    char palette_storage[AMX_PALETTE_SIZE];
-    tilecfg.tile_lazy_configure(palette, palette_storage);
+    // a member of `jit_amx_tilecfg_t` class. STTILECFG also requires 64-byte
+    // alignment; a leftover TILECFG.start_row is visible here.
+    alignas(64) char new_palette[AMX_PALETTE_SIZE];
+    alignas(64) char old_palette[AMX_PALETTE_SIZE];
+    std::memcpy(new_palette, palette, AMX_PALETTE_SIZE);
+    tilecfg.tile_lazy_configure(new_palette, old_palette);
     return status::success;
 };
 

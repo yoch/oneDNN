@@ -14,6 +14,8 @@
 * limitations under the License.
 *******************************************************************************/
 
+#include <cstring>
+#include <immintrin.h>
 #include <tuple>
 
 #include "common/c_types_map.hpp"
@@ -57,6 +59,15 @@ static size_t blk_off(const memory_desc_wrapper &mdw, dim_t n, dim_t c, dim_t d,
         default: assert(!"unsupported ndims"); return size_t(0);
     }
 };
+
+static void copy_amx_c_panel(char *dst, dim_t ld_dst, const char *src,
+        dim_t ld_src, int rows, int cols, size_t dt_size) {
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(dst + (size_t)r * (size_t)ld_dst * dt_size,
+                src + (size_t)r * (size_t)ld_src * dt_size,
+                (size_t)cols * dt_size);
+    }
+}
 
 namespace {
 template <typename ker_type>
@@ -323,7 +334,9 @@ status_t brgemm_inner_product_fwd_t<isa>::execute_forward(
                 switch (jbgp.loop_order) {
                     case loop_order_t::osc_occ_osb_ocb_icc:
                         c_buf_idx = ithr;
-                        c_buf_nrows = jbgp.M;
+                        c_buf_nrows = (is_amx && jbgp.nthr > 1)
+                                ? (size_t)jbgp.M + 32
+                                : (size_t)jbgp.M;
 
                         // Single small block buffer, no walk needed.
                         c_buf_walk = 0;
@@ -805,6 +818,15 @@ status_t brgemm_inner_product_fwd_t<isa>::execute_forward(
                         src_dscales + src_scales_offset,
                         src_grouped_sum + src_grouped_sum_offset, ic);
             }
+        }
+        if (use_c_buffer && is_amx && jbgp.nthr > 1
+                && jbgp.acc_dt == jbgp.dst_dt && is_last_ic_chunk
+                && last_spatial_slice && (gemm_batch > 0 || is_ic_tail)) {
+            const int m_eff = is_os_tail ? jbgp.mb - n : jbgp.os_block;
+            const int n_eff = is_oc_tail ? jbgp.oc - oc : jbgp.oc_block;
+            _mm_sfence();
+            copy_amx_c_panel(dst + dst_off, jbgp.LDD, c_buffer, jbgp.LDC, m_eff,
+                    n_eff, acc_dt_size);
         }
     };
 

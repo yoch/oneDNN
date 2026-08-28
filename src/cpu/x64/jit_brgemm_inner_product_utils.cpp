@@ -816,11 +816,17 @@ status_t jit_brgemm_ip_fwd_conf_t::init_conf(cpu_isa_t isa,
     }
 
     jbgp.use_buffer = (IMPLICATION(jbgp.dst_dt == jbgp.acc_dt, jbgp.with_sum))
-            || (jbgp.nthr_ic_b > 1);
+            || (jbgp.nthr_ic_b > 1)
+            || (jbgp.is_amx && jbgp.nthr > 1);
 
     // NOTE: Choose loop order before setting brgemm buffer leading dimensions,
     // since buffer size might depend on loop order chosen.
     choose_loop_order();
+    // AMX TILESTORED into a shared dst (use_buffer=0) races across threads
+    // on a 32x32 tile group. Keep the per-thread acc buffer loop order so
+    // LDC == oc_block and each thread owns a compact C panel.
+    if (jbgp.is_amx && jbgp.nthr > 1 && jbgp.nthr_ic_b <= 1)
+        jbgp.loop_order = osc_occ_osb_ocb_icc;
 
     // If innermost loop on driver around the kernel matches kernel outermost
     // loop dimension (m-dim), we can reduce blocking to the same used in
@@ -1822,7 +1828,9 @@ void jit_brgemm_ip_fwd_conf_t::init_scratchpad(
             switch (jbgp.loop_order) {
                 case osc_occ_osb_ocb_icc:
                     nbuffers = jbgp.nthr;
-                    nrows = jbgp.M;
+                    nrows = (jbgp.is_amx && jbgp.nthr > 1)
+                            ? (size_t)jbgp.M + 32
+                            : (size_t)jbgp.M;
                     break;
                 case osc_occ_icc_osb_ocb:
                     nbuffers = jbgp.nthr;
@@ -1837,7 +1845,7 @@ void jit_brgemm_ip_fwd_conf_t::init_scratchpad(
         }
         nelements = nbuffers * nrows * jbgp.LDC;
         scratchpad.book(key_brgemm_primitive_buffer, nelements,
-                types::data_type_size(jbgp.acc_dt));
+                types::data_type_size(jbgp.acc_dt), 64);
     }
 
     if (jbgp.use_buffer_a) {
