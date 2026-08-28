@@ -175,6 +175,11 @@ struct brgemm_inner_product_fwd_t : public primitive_t {
                                     jbgp_.amx_buf_size_per_thread);
             }
 
+            if (jbgp_.is_amx && jbgp_.amx_buf_size_per_thread > 0)
+                jbgp_.amx_buf_size_per_thread = nstl::max(
+                        utils::rnd_up(jbgp_.amx_buf_size_per_thread + 64, 4096),
+                        jbgp_.amx_buf_size_per_thread);
+
             auto scratchpad = scratchpad_registry().registrar();
             jbgp_.init_scratchpad(scratchpad);
 
@@ -414,6 +419,11 @@ struct brgemm_inner_product_bwd_data_t : public primitive_t {
                 }
             }
 
+            if (jbgp_.is_amx && jbgp_.amx_buf_size_per_thread > 0)
+                jbgp_.amx_buf_size_per_thread = nstl::max(
+                        utils::rnd_up(jbgp_.amx_buf_size_per_thread + 64, 4096),
+                        jbgp_.amx_buf_size_per_thread);
+
             auto scratchpad = scratchpad_registry().registrar();
             jbgp_.init_scratchpad(scratchpad);
 
@@ -602,6 +612,11 @@ struct brgemm_inner_product_bwd_weights_t : public primitive_t {
                                     jbgp_.amx_buf_size_per_thread);
                 }
             }
+
+            if (jbgp_.is_amx && jbgp_.amx_buf_size_per_thread > 0)
+                jbgp_.amx_buf_size_per_thread = nstl::max(
+                        utils::rnd_up(jbgp_.amx_buf_size_per_thread + 64, 4096),
+                        jbgp_.amx_buf_size_per_thread);
 
             auto scratchpad = scratchpad_registry().registrar();
             jbgp_.init_scratchpad(scratchpad);

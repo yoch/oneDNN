@@ -953,7 +953,6 @@ void jit_brgemm_amx_uker_base_t::load_accumulators(brgemm_iteration_t &bi) {
             tileloadd(Tmm(get_C_tensor(bi, bdb, ldb)),
                     ptr[reg_C + c_offset + reg_stride_ld_block]);
         } else {
-            // call tilezero on very first iteration
             if (!brg.interleave_tilestores_
                     || everyone_is(0u, bi.bdi->idx, bi.ldi->idx))
                 tilezero(Tmm(get_C_tensor(bi, bdb, ldb)));
@@ -3049,6 +3048,10 @@ void jit_brgemm_amx_uker_base_t::generate() {
 
     add(rsp, regscratchpad_.Size());
 
+    // TILESTORED is weakly ordered vs GP/SIMD loads. Drivers that memcpy a
+    // private C panel (or otherwise read C) right after the kernel would
+    // otherwise observe a partial tile group, run-to-run.
+    sfence();
     postamble();
 
     if (brg.with_eltwise)

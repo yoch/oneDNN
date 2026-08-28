@@ -21,6 +21,9 @@
 #include "common/type_helpers.hpp"
 #include "common/utils.hpp"
 
+#include <cstring>
+#include <immintrin.h>
+
 #include "cpu/cpu_primitive.hpp"
 #include "cpu/matmul/matmul_utils.hpp"
 #include "cpu/scale_utils.hpp"
@@ -56,6 +59,17 @@ int get_brg_batchsize(
             : is_bs_tail ? bgmmc.brgemm_batch_tail_size
                          : bgmmc.brgemm_batch_size;
     return bs;
+}
+
+static constexpr int amx_c_guard_rows = 32;
+
+static void copy_amx_c_panel(char *dst, dim_t ld_dst, const char *src,
+        dim_t ld_src, int rows, int cols, size_t dt_size) {
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(dst + (size_t)r * (size_t)ld_dst * dt_size,
+                src + (size_t)r * (size_t)ld_src * dt_size,
+                (size_t)cols * dt_size);
+    }
 }
 
 int get_brg_kernel_index(const brgemm_matmul_conf_t &bgmmc, bool is_bs_tail,
@@ -431,6 +445,10 @@ status_t brgemm_matmul_t<isa>::pd_t::init(engine_t *engine) {
         bgmmc_.wsp_tile_per_thr_bytes = nstl::max(
                 brg.get_wsp_buffer_size(), bgmmc_.wsp_tile_per_thr_bytes);
     }
+    if (bgmmc_.wsp_tile_per_thr_bytes > 0)
+        bgmmc_.wsp_tile_per_thr_bytes = nstl::max(
+                rnd_up(bgmmc_.wsp_tile_per_thr_bytes + 64, 4096),
+                bgmmc_.wsp_tile_per_thr_bytes);
 
     auto scratchpad = scratchpad_registry().registrar();
     init_scratchpad(scratchpad, bgmmc_);
@@ -732,9 +750,10 @@ void brgemm_matmul_t<isa>::compute_kernel(
     const auto ptr_bias = brgmm_ctx.get_bias_ptr(n);
     auto ptr_D = brgmm_ctx.get_data_C_ptr(
             b_idx, brgmm_ctx.get_M_idx(m_blk_idx, true), n);
+    char *priv_C = brgmm_ctx.get_amx_priv_c_ptr(ithr);
     auto ptr_C = (bgmmc.use_buffer_c)
             ? brgmm_ctx.get_buf_C_ptr(ithr, m_blk_idx, n_blk_idx)
-            : ptr_D;
+            : (priv_C ? priv_C : ptr_D);
 
     const auto zp_comp_a
             = brgmm_ctx.get_zp_a_compensation_ptr(ithr, b_idx, n_blk_idx);
@@ -862,6 +881,15 @@ void brgemm_matmul_t<isa>::compute_kernel(
 
     brgmm_ctx.maybe_restore_dst_values_from_buffer(
             ithr, b_idx, m_blk_idx, n_blk_idx);
+
+    if (priv_C && bgmmc.acc_dt == bgmmc.dst_dt && is_last_K_blk
+            && !bgmmc.use_buffer_c) {
+        const int m_eff = brgmm_ctx.get_M_kernel_size(m_blk_idx);
+        const int n_eff = brgmm_ctx.get_N_kernel_size(n_blk_idx);
+        _mm_sfence();
+        copy_amx_c_panel(ptr_D, brgmm_ctx.get_LDD(), priv_C, brgmm_ctx.get_LDC(),
+                m_eff, n_eff, (size_t)bgmmc.acc_dt_sz);
+    }
 }
 
 template <cpu_isa_t isa>
@@ -1433,6 +1461,15 @@ struct brgemm_matmul_t<isa>::brg_matmul_exec_ctx_t {
                 : nullptr;
 
         is_amx_ = is_superset(isa, avx512_core_amx);
+        amx_priv_c_ptr_ = nullptr;
+        amx_priv_c_per_thr_ = 0;
+        if (!bgmmc.use_buffer_c && is_amx_ && bgmmc.nthr > 1) {
+            amx_priv_c_ptr_ = scratchpad.template get<char>(
+                    key_brgemm_primitive_buffer);
+            amx_priv_c_per_thr_ = ((size_t)bgmmc.M_blk
+                            + (size_t)amx_c_guard_rows)
+                    * (size_t)bgmmc.LDC * (size_t)bgmmc.acc_dt_sz;
+        }
         wsp_tile_ptr_ = is_amx_
                 ? ctx.get_scratchpad_grantor().template get<char>(
                           key_conv_amx_tile_buffer)
@@ -1912,6 +1949,11 @@ struct brgemm_matmul_t<isa>::brg_matmul_exec_ctx_t {
         const auto k_outer = (k_in_batch / vnni_factor) * vnni_factor;
         offset += k_outer * bgmmc_.buffer_b_k_stride;
         return buf_B_ptr_ + offset;
+    }
+
+    char *get_amx_priv_c_ptr(int ithr) const {
+        if (!amx_priv_c_ptr_) return nullptr;
+        return amx_priv_c_ptr_ + (size_t)ithr * amx_priv_c_per_thr_;
     }
 
     char *get_buf_C_ptr(int ithr, int m_blk_idx, int n_blk_idx) const {
@@ -2451,6 +2493,9 @@ private:
     char *buf_C_ptr_;
     char *buf_D_ptr_;
     char *buf_reduce_ptr_;
+
+    char *amx_priv_c_ptr_;
+    size_t amx_priv_c_per_thr_;
 
     char *wsp_tile_ptr_;
     const char *bias_ptr_;
